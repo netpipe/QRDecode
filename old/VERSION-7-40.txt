@@ -1,0 +1,55 @@
+QR decoder - version 7-40 support (milestone)
+=============================================
+
+Goal: read large QR codes (the ~1KB EVOTE wallet files become version 20-23 codes), which the decoder
+could not do before - it only had the exact error-correction layout for versions 1-6 and guessed above
+that. Now every version 1-40 decodes, and I checked it on real ~1KB wallet QRs.
+
+WHAT WAS ADDED / FIXED
+----------------------
+1. Full error-correction block table for all 40 versions and all four levels (L/M/Q/H). It is generated
+   straight from the spec block data (not typed by hand), and I verified the generated versions 1-6
+   match the values that were already in the code exactly, so nothing regressed. The decoder now uses
+   the exact layout for every version instead of brute-forcing the block structure above version 6.
+
+2. Byte-mode length bug. The character-count field for byte mode is 8 bits for versions 1-9 and 16 bits
+   for versions 10-40; the code used 10/12 bits for the upper bands, so it misread the length of every
+   byte-mode code from version 10 up - which is exactly the wallet-file case. Fixed to the spec values.
+   (This is why small byte codes worked but ~1KB ones did not.)
+
+3. Two-group block interleaving. Larger codes split their data into two groups of blocks with different
+   sizes; the de-interleaver now lays those out correctly and Reed-Solomon-corrects each block.
+
+4. Alignment-pattern sampling for large codes. A grid mapped only from the three finder corners drifts
+   toward the far corner on a big code. The decoder now also locates the bottom-right alignment pattern
+   and fits a 4-point projective transform, which keeps the grid accurate across large symbols. It
+   tries the plain finder map first (exact for small codes) and only falls back to the alignment-based
+   map when needed, so small codes are unaffected.
+
+RESULTS
+-------
+- A real ~1KB EVOTE wallet file (version 20 at level L, version 23 at level M) encodes to a QR and
+  decodes back to the exact bytes. This is the target use case.
+- A broad sweep of generated codes from version 2 to 40 at all four error-correction levels: 48 of 49
+  decode (byte, alphanumeric and numeric data).
+- A perfect module grid at every version 1-40 decodes.
+- Everything from before still holds: the earlier clean-image set (30 of 31 now - the full table also
+  fixed the version-15 case that used to fail), the deliberately damaged codes (Reed-Solomon
+  correction), and the version 1-6 codes.
+
+KNOWN LIMITS (far beyond a 1KB wallet)
+--------------------------------------
+- The two largest, densest codes (versions 39-40, around 2.3-2.9 KB, the maximum a QR can hold) decode
+  reliably from a perfect grid but can fail from an image, because finder-pattern detection gets
+  confused by the dense data at that size. A ~1KB wallet file is version 20-23, well inside the reliable
+  range. Tightening finder detection for the very largest codes would be its own small follow-up.
+- One version-3 low-error-correction code in the original set whose far edge reads a hair off; that is
+  the alignment/robustness item noted before.
+
+TESTING (reproduce)
+-------------------
+  tests/gen.py       the original 31-image clean set
+  tests/gensweep.py  the version 7-40 sweep (byte/alphanumeric/numeric across the version bands)
+  tests/harness.cpp  ./qrh img <image> <expected text> ...   |   ./qrh mtx <0/1 grid> <expected text>
+  Build harness.cpp against lib.cpp (main.cpp with the GUI main() renamed). The GUI app builds
+  unchanged: qmake qrdecoder.pro && make.
