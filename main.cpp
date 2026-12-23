@@ -20,6 +20,8 @@
 #include <QtMath>
 #include <algorithm>
 #include <functional>
+#include <array>
+#include <QElapsedTimer>
 #include <QCursor>
 #include <QLineF>
 #include <QPointF>
@@ -426,6 +428,75 @@ static bool selectBestThree(const QVector<FinderPattern>& pats, int& tl, int& tr
     tl = bTL; tr = bTR; bl = bBL; return true;
 }
 
+// Data areas are full of small patches that pass the (deliberately loose) finder test, so the single
+// best-looking triangle is sometimes made of fakes. Rank candidate triangles instead: the same shape score
+// as selectBestThree, plus a bonus for size (the real finders span the whole code). The caller tries them
+// in order; a wrong triangle can never produce data because the Reed-Solomon check rejects it.
+static QVector<std::array<int, 3>> rankTriples(QVector<FinderPattern> pats, int w, int h, int maxN, QVector<int> *origIndex) {
+    // keep the most-detected candidates (a real finder is hit on many scan lines)
+    QVector<int> idx(pats.size()); for (int i = 0; i < idx.size(); ++i) idx[i] = i;
+    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return pats[a].count > pats[b].count; });
+    if (idx.size() > 120) idx.resize(120);
+    QVector<FinderPattern> top; for (int i : idx) top << pats[i];
+    *origIndex = idx;
+    const double diag = qSqrt(double(w) * w + double(h) * h);
+    struct T { double score; std::array<int, 3> t; };
+    QVector<T> best;
+    auto flush = [&] { std::sort(best.begin(), best.end(), [](const T &a, const T &b) { return a.score < b.score; }); if (best.size() > maxN) best.resize(maxN); };
+    for (int i = 0; i < top.size(); ++i) for (int j = 0; j < top.size(); ++j) {
+        if (i == j) continue;
+        for (int k = j + 1; k < top.size(); ++k) {
+            if (i == k) continue;
+            const QPointF v1 = top[j].center - top[i].center, v2 = top[k].center - top[i].center;
+            const double len1 = qSqrt(v1.x() * v1.x() + v1.y() * v1.y()), len2 = qSqrt(v2.x() * v2.x() + v2.y() * v2.y());
+            if (len1 < 10 || len2 < 10) continue;
+            const double ratio = qAbs(len1 - len2) / qMax(len1, len2);
+            if (ratio > 0.25) continue;                                   // legs of a QR are equal (perspective aside)
+            const double dot = v1.x() * v2.x() + v1.y() * v2.y();
+            const double angle = qAbs(qAcos(qBound(-1.0, dot / (len1 * len2), 1.0)) - 1.57079632679);
+            if (angle > 0.5) continue;
+            const double modVar = (qAbs(top[i].moduleSize - top[j].moduleSize) + qAbs(top[i].moduleSize - top[k].moduleSize)) / top[i].moduleSize;
+            const double score = angle * 10.0 + ratio * 5.0 + modVar * 5.0 - 3.0 * qMin(len1, len2) / diag;
+            const double cross = v1.x() * v2.y() - v1.y() * v2.x();
+            best.push_back({score, cross > 0 ? std::array<int, 3>{i, j, k} : std::array<int, 3>{i, k, j}});
+            if (best.size() > 4 * maxN) flush();
+        }
+    }
+    flush();
+    QVector<std::array<int, 3>> out; for (const T &t : best) out << std::array<int, 3>{idx[t.t[0]], idx[t.t[1]], idx[t.t[2]]};
+    return out;
+}
+
+// Re-measure a finder from its own rings: along a row and a column through the centre, the black centre
+// square, the white ring and the black ring give the outer edges; the centre is their midpoint and the module
+// size their width / 7. Candidates merged with a nearby data patch drift by up to a module otherwise.
+static void refineFinder(const QVector<uchar> &bin, int w, int h, QPointF &c, double &mod) {
+    auto at = [&](int x, int y) { return x >= 0 && y >= 0 && x < w && y < h && bin[y * w + x]; };
+    auto outer = [&](bool horiz, int fixed, int start, int &lo, int &hi) -> bool {
+        auto px = [&](int i) { return horiz ? at(i, fixed) : at(fixed, i); };
+        const int lim = horiz ? w : h, maxRun = int(mod * 5) + 3;
+        if (!px(start)) return false;
+        int a = start, b = start;
+        while (a - 1 >= 0 && px(a - 1) && start - a < maxRun) --a;            // centre square
+        while (b + 1 < lim && px(b + 1) && b - start < maxRun) ++b;
+        for (int phase = 0; phase < 2; ++phase) {                              // white ring, then black ring
+            const bool want = phase == 1;
+            int n = 0; while (a - 1 >= 0 && px(a - 1) == want && n < maxRun) { --a; ++n; } if (n == 0) return false;
+            n = 0; while (b + 1 < lim && px(b + 1) == want && n < maxRun) { ++b; ++n; } if (n == 0) return false;
+        }
+        lo = a; hi = b; return true;
+    };
+    for (int it = 0; it < 2; ++it) {
+        int l, r, t, bt;
+        if (!outer(true, qRound(c.y()), qRound(c.x()), l, r)) return;
+        const double cx = (l + r) / 2.0;
+        if (!outer(false, qRound(cx), qRound(c.y()), t, bt)) return;
+        const double cy = (t + bt) / 2.0, m = ((r - l + 1) + (bt - t + 1)) / 14.0;
+        if (qAbs(m - mod) > mod * 0.5) return;                                 // not this finder's rings - keep as is
+        c = QPointF(cx, cy); mod = m;
+    }
+}
+
 static int otsuThreshold(const QImage& gray) {
     int hist[256] = {0};
     int total = gray.width() * gray.height();
@@ -587,9 +658,35 @@ static bool decodeQRImage(const QImage &img, QByteArray &out) {
 
     QVector<FinderPattern> patterns;
     findPatterns(cropped, cw, ch, patterns);
-    int tl = -1, tr = -1, bl = -1;
-    if (!selectBestThree(patterns, tl, tr, bl)) return false;
+    // Candidate triangles: the ones at the corners of the code's area first, then ranked guesses. (The old
+    // selectBestThree compared every combination of ALL candidates: 10+ seconds on a big code with ~700 of them.)
+    QVector<std::array<int, 3>> triples;
+    // flat scans / screenshots: the real finders are the candidates nearest the corners of the code's area
+    {
+        auto orient = [&](int i, int j, int k) {
+            const QPointF v1 = patterns[j].center - patterns[i].center, v2 = patterns[k].center - patterns[i].center;
+            return (v1.x() * v2.y() - v1.y() * v2.x()) > 0 ? std::array<int, 3>{i, j, k} : std::array<int, 3>{i, k, j};
+        };
+        const QPointF corner[4] = {QPointF(0, 0), QPointF(cw, 0), QPointF(0, ch), QPointF(cw, ch)};
+        int near[4] = {-1, -1, -1, -1};
+        for (int c = 0; c < 4; ++c) { double bd = 1e18;
+            for (int i = 0; i < patterns.size(); ++i) { if (patterns[i].count < 2) continue; const double d = QLineF(corner[c], patterns[i].center).length(); if (d < bd) { bd = d; near[c] = i; } } }
+        const int rightAngle[4][3] = {{0, 1, 2}, {1, 3, 0}, {3, 2, 1}, {2, 0, 3}};   // corner at the right angle + its two neighbours
+        for (const auto &ra : rightAngle) {
+            const int i = near[ra[0]], j = near[ra[1]], k = near[ra[2]];
+            if (i < 0 || j < 0 || k < 0 || i == j || j == k || i == k) continue;
+            const auto t = orient(i, j, k); if (!triples.contains(t)) triples << t;
+        }
+    }
+    { QVector<int> orig; for (const auto &t : rankTriples(patterns, cw, ch, 40, &orig)) if (!triples.contains(t)) triples << t; }
+    if (triples.isEmpty()) return false;
 
+    auto tryTriple = [&](int tl, int tr, int bl) -> bool {
+      for (int refine = 0; refine < 2; ++refine) {           // as detected first (unchanged), then re-measured finders
+    QVector<FinderPattern> P = patterns;
+    if (refine) { for (int k : {tl, tr, bl}) refineFinder(cropped, cw, ch, P[k].center, P[k].moduleSize);
+                  if (QLineF(P[tl].center, patterns[tl].center).length() + QLineF(P[tr].center, patterns[tr].center).length() + QLineF(P[bl].center, patterns[bl].center).length() < 0.5) return false; }
+    const QVector<FinderPattern> &patterns = P;
     QPointF TL_img = patterns[tl].center + QPointF(minX, minY);
     QPointF TR_img = patterns[tr].center + QPointF(minX, minY);
     QPointF BL_img = patterns[bl].center + QPointF(minX, minY);
@@ -669,6 +766,14 @@ static bool decodeQRImage(const QImage &img, QByteArray &out) {
                 }
             }
         }
+    }
+      }
+    return false;
+    };
+    QElapsedTimer budget; budget.start();
+    for (int n = 0; n < triples.size(); ++n) {
+        if (tryTriple(triples[n][0], triples[n][1], triples[n][2])) return true;
+        if (n >= 5 && budget.elapsed() > 4000) break;           // no QR here worth waiting for - don't freeze the window
     }
     return false;
 }
